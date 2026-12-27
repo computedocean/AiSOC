@@ -1,0 +1,251 @@
+"""Unit tests for the aisoc-sdk Python client.
+
+Uses pytest-httpx to intercept outgoing requests — no real server needed.
+"""
+
+from __future__ import annotations
+
+import pytest
+from pytest_httpx import HTTPXMock
+
+from aisoc_sdk import AiSOCClient, AiSOCError
+from aisoc_sdk.models import AlertSeverity, AlertStatus
+
+
+BASE_URL = "https://aisoc.test"
+TOKEN = "aisoc_test_token"
+
+
+# ─── Fixtures ─────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+async def client():
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as c:
+        yield c
+
+
+# ─── Alert tests ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_alerts_list(httpx_mock: HTTPXMock):
+    page_data = {
+        "items": [
+            {
+                "id": "a1",
+                "tenant_id": "t1",
+                "title": "Test Alert",
+                "severity": "critical",
+                "status": "open",
+                "source": "siem",
+                "mitre_tactics": [],
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-01T00:00:00Z",
+            }
+        ],
+        "total": 1,
+        "page": 1,
+        "page_size": 20,
+    }
+    httpx_mock.add_response(json=page_data)
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        page = await client.alerts.list()
+
+    assert page.total == 1
+    assert page.items[0].id == "a1"
+    assert page.items[0].severity == AlertSeverity.CRITICAL
+
+
+@pytest.mark.asyncio
+async def test_alerts_get(httpx_mock: HTTPXMock):
+    alert_data = {
+        "id": "a42",
+        "tenant_id": "t1",
+        "title": "Critical Alert",
+        "severity": "high",
+        "status": "in_progress",
+        "source": "edr",
+        "mitre_tactics": ["TA0001"],
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+    }
+    httpx_mock.add_response(json=alert_data)
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        alert = await client.alerts.get("a42")
+
+    assert alert.id == "a42"
+    assert alert.status == AlertStatus.IN_PROGRESS
+
+
+# ─── Case tests ───────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_cases_create(httpx_mock: HTTPXMock):
+    case_data = {
+        "id": "c1",
+        "tenant_id": "t1",
+        "case_number": "CASE-001",
+        "title": "Incident",
+        "status": "open",
+        "priority": "high",
+        "mitre_tactics": [],
+        "alert_ids": [],
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+    }
+    httpx_mock.add_response(status_code=201, json=case_data)
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        case = await client.cases.create(title="Incident", priority="high")
+
+    assert case.id == "c1"
+    assert case.case_number == "CASE-001"
+
+
+@pytest.mark.asyncio
+async def test_a_204_delete_resolves_to_none(httpx_mock: HTTPXMock):
+    """This used to exercise ``cases.delete``.
+
+    That method called a DELETE route the API has never declared, and this
+    test passed anyway because ``httpx_mock`` answers whatever the client
+    asks. Repointed at ``playbooks.delete``, which is a real 204.
+    """
+    httpx_mock.add_response(status_code=204)
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        result = await client.playbooks.delete("p1")
+
+    assert result is None
+    assert httpx_mock.get_requests()[0].url.path == "/api/v1/playbooks/p1"
+
+
+# ─── Error handling ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_raises_aisoc_error_on_404(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(status_code=404, json={"detail": "Not found"})
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        with pytest.raises(AiSOCError) as exc_info:
+            await client.alerts.get("missing")
+
+    assert exc_info.value.status_code == 404
+    assert "Not found" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_raises_aisoc_error_on_403(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(status_code=403, json={"detail": "Forbidden"})
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        with pytest.raises(AiSOCError) as exc_info:
+            await client.cases.list()
+
+    assert exc_info.value.status_code == 403
+
+
+# ─── Auth header ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_bearer_token_is_sent(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(json={"items": [], "total": 0, "page": 1, "page_size": 20})
+
+    async with AiSOCClient(base_url=BASE_URL, token="aisoc_my_secret") as client:
+        await client.alerts.list()
+
+    request = httpx_mock.get_requests()[0]
+    assert request.headers["Authorization"] == "Bearer aisoc_my_secret"
+
+
+# ─── Context manager ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_context_manager_required():
+    client = AiSOCClient(base_url=BASE_URL, token=TOKEN)
+    with pytest.raises(RuntimeError):
+        await client.graphql("{ __typename }")
+
+
+# ─── GraphQL ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_graphql_query(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(json={"data": {"__typename": "Query"}})
+
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        result = await client.graphql("{ __typename }")
+
+    assert result["data"]["__typename"] == "Query"
+
+
+# ─── Rule exceptions and expected activity (v25) ──────────────────────────────
+
+
+async def test_rule_exception_create_sends_what_the_api_requires(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE_URL}/api/v1/rules/r-1/exceptions",
+        json={"id": "e-1", "name": "backup host", "suppressed_count": 0},
+        status_code=201,
+    )
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        created = await client.rule_exceptions.create(
+            "r-1",
+            name="backup host",
+            reason="nightly backup",
+            conditions={"src_host": "bk-01", "port": 445},
+        )
+    sent = httpx_mock.get_request()
+    assert sent is not None
+    assert (
+        sent.read()
+        == b'{"name":"backup host","reason":"nightly backup","conditions":{"src_host":"bk-01","port":445}}'
+    )
+    assert created["suppressed_count"] == 0
+
+
+async def test_rule_exception_preview_and_delete(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE_URL}/api/v1/rules/r-1/exceptions/preview",
+        json={"scanned": 12, "matched": 3},
+    )
+    httpx_mock.add_response(
+        method="DELETE", url=f"{BASE_URL}/api/v1/rules/r-1/exceptions/e-1", status_code=204
+    )
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        assert await client.rule_exceptions.preview("r-1", {"port": 445}) == {
+            "scanned": 12,
+            "matched": 3,
+        }
+        await client.rule_exceptions.delete("r-1", "e-1")
+
+
+async def test_expected_activity_update_is_a_put_and_preview_names_the_alert(
+    httpx_mock: HTTPXMock,
+) -> None:
+    httpx_mock.add_response(
+        method="PUT",
+        url=f"{BASE_URL}/api/v1/expected-activity/d-1",
+        json={"id": "d-1", "version": 2},
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE_URL}/api/v1/expected-activity/preview?alert_id=a-9",
+        json={"status": "match", "effect": "none"},
+    )
+    async with AiSOCClient(base_url=BASE_URL, token=TOKEN) as client:
+        updated = await client.expected_activity.update(
+            "d-1", actor="jordan@example.com", actions=["a"], target_patterns=["t-*"], reason="r"
+        )
+        preview = await client.expected_activity.preview("a-9")
+    assert updated["version"] == 2
+    assert preview["status"] == "match"
